@@ -1,0 +1,11 @@
+# feather-bridge — Independent Rust/WASM client-bridge plugin (protocol v6).
+# Config: plugins/feather-bridge/config.yml (or legacy plugins/feather/config.yml)
+commands = ["feather"]
+
+command-permission-op = 2
+
+[command-permissions]
+"feather" = "feather.admin"
+
+[permissions]
+"feather.admin" = "op"

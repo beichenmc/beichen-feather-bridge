@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "feather-bridge"
+description = "Independent Rust/WASM client-bridge plugin for BeichenMC with Feather Server API (protocol v6)-compatible Discord Rich Presence, mod control, and world sync."
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+uuid = { version = "1", features = ["v3", "v4"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
