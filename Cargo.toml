@@ -12,8 +12,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.4-mc26.3" }
-beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.4-mc26.3" }
+beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

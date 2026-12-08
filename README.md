@@ -2,7 +2,7 @@
 
 Independent Rust/WASM client-bridge plugin for BeichenMC with Feather Server API (protocol v6)-compatible Discord Rich Presence, mod control, and world sync.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 
