@@ -316,18 +316,53 @@ fn load_config() -> Config {
     serde_yaml::from_str(&text).unwrap_or_default()
 }
 
-fn expand_placeholders(raw: &str, player_name: &str, world_key: &str, online_count: usize) -> String {
-    raw.replace("%player%", player_name)
-        .replace("{PLAYER}", player_name)
-        .replace("%world%", world_key)
-        .replace("%player_count%", &online_count.to_string())
+fn activity_needs_player_count(cfg: &Config) -> bool {
+    cfg.activity.show_party_size
+        || cfg
+            .activity
+            .image_text
+            .as_deref()
+            .is_some_and(|s| s.contains("%player_count%"))
+        || cfg
+            .activity
+            .details
+            .as_deref()
+            .is_some_and(|s| s.contains("%player_count%"))
+        || cfg
+            .activity
+            .state
+            .as_deref()
+            .is_some_and(|s| s.contains("%player_count%"))
 }
 
-fn push_activity_to_player(cfg: &Config, uid: &str, player_name: &str, world_key: &str) {
+fn expand_placeholders(raw: &str, player_name: &str, world_key: &str, online_count: usize) -> String {
+    let mut out = raw
+        .replace("%player%", player_name)
+        .replace("{PLAYER}", player_name)
+        .replace("%world%", world_key);
+    if out.contains("%player_count%") {
+        out = out.replace("%player_count%", &online_count.to_string());
+    }
+    out
+}
+
+fn push_activity_to_player(
+    cfg: &Config,
+    uid: &str,
+    player_name: &str,
+    world_key: &str,
+    online_count_override: Option<usize>,
+) {
     if cfg.activity.enabled == Some(false) {
         return;
     }
-    let online_count = server::online_players().len().max(1);
+    let online_count = if let Some(n) = online_count_override {
+        n
+    } else if activity_needs_player_count(cfg) {
+        server::online_players().len().max(1)
+    } else {
+        1
+    };
     let image = cfg.activity.image.as_deref();
     let image_text = cfg
         .activity
@@ -380,6 +415,7 @@ impl Guest for FeatherPlugin {
         events::register(EventKind::PlayerJoin, Priority::Monitor, false);
         events::register(EventKind::PlayerQuit, Priority::Monitor, false);
         events::register(EventKind::DimensionChange, Priority::Monitor, false);
+        events::set_listening(EventKind::DimensionChange, false);
         events::register(EventKind::PluginMessage, Priority::Normal, false);
 
         let has_rpc = config.activity.enabled != Some(false)
@@ -406,8 +442,14 @@ impl Guest for FeatherPlugin {
                 egress::send_plugin_message(&ev.player, "minecraft:register", CHANNEL.as_bytes());
             }
             Event::PlayerQuit(ev) => {
-                if let Some(rt) = RUNTIME.lock().as_mut() {
-                    rt.sessions.remove(&ev.player);
+                let mute_dim = if let Some(rt) = RUNTIME.lock().as_mut() {
+                    rt.sessions.remove(&ev.player).is_some()
+                        && !rt.sessions.values().any(|s| s.state == HandshakeState::Active)
+                } else {
+                    false
+                };
+                if mute_dim {
+                    events::set_listening(EventKind::DimensionChange, false);
                 }
             }
             Event::DimensionChange(ev) => {
@@ -485,8 +527,10 @@ impl Guest for FeatherPlugin {
                             let mc = session.mods.len();
                             drop(guard);
 
+                            events::set_listening(EventKind::DimensionChange, true);
+
                             if let Some(info) = server::get_player_info(&uid) {
-                                push_activity_to_player(&cfg, &uid, &info.name, &info.world);
+                                push_activity_to_player(&cfg, &uid, &info.name, &info.world, None);
                                 send_feather_packet(&uid, &encode_s2c_world_change(&info.world));
                                 if !cfg.blocked_mods.is_empty() {
                                     send_feather_packet(
@@ -583,9 +627,11 @@ impl Guest for FeatherPlugin {
                     .map(|(u, _)| u.clone())
                     .collect();
                 drop(guard);
+                let online_count = (!active_uids.is_empty() && activity_needs_player_count(&cfg))
+                    .then(|| server::online_players().len().max(1));
                 for uid in &active_uids {
                     if let Some(info) = server::get_player_info(uid) {
-                        push_activity_to_player(&cfg, uid, &info.name, &info.world);
+                        push_activity_to_player(&cfg, uid, &info.name, &info.world, online_count);
                     }
                 }
                 send_mm(
