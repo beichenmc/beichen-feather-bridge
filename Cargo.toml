@@ -3,7 +3,7 @@
 [package]
 name = "feather-bridge"
 description = "Independent Rust/WASM client-bridge plugin for BeichenMC with Feather Server API (protocol v6)-compatible Discord Rich Presence, mod control, and world sync."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false
