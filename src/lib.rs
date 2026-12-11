@@ -45,6 +45,8 @@ const S2C_CLEAR_DISCORD_ACTIVITY: i32 = 13;
 const S2C_MISS_PENALTY_STATE: i32 = 14;
 
 const MOD_ACTION_BLOCK: i32 = 0;
+const MOD_ACTION_UNBLOCK: i32 = 1;
+const MOD_ACTION_ENABLE: i32 = 2;
 const MOD_ACTION_DISABLE: i32 = 3;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -258,6 +260,21 @@ fn encode_s2c_miss_penalty(enabled: bool) -> Vec<u8> {
     w.write_varint(S2C_MISS_PENALTY_STATE);
     w.write_bool(enabled);
     w.buf
+}
+
+/// Compute `(added, removed)` between an old and new mod list (preserving order).
+fn diff_mod_lists(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
+    let added = new
+        .iter()
+        .filter(|m| !old.iter().any(|o| o == *m))
+        .cloned()
+        .collect();
+    let removed = old
+        .iter()
+        .filter(|m| !new.iter().any(|n| n == *m))
+        .cloned()
+        .collect();
+    (added, removed)
 }
 
 fn send_feather_packet(player_uuid: &str, encoded: &[u8]) {
@@ -617,7 +634,41 @@ impl Guest for FeatherPlugin {
                     ),
                 );
             }
+            "list" => {
+                let mut entries: Vec<(String, &'static str, usize)> = rt
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.state == HandshakeState::Active)
+                    .map(|(uid, s)| {
+                        let name = server::get_player_info(uid)
+                            .map(|info| info.name)
+                            .unwrap_or_else(|| uid.clone());
+                        (name, s.platform, s.mods.len())
+                    })
+                    .collect();
+                drop(guard);
+                entries.sort_unstable_by(|a, b| {
+                    a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+                });
+                if entries.is_empty() {
+                    send_mm(&target, &format!("{PREFIX}<gray>No active Feather clients.</gray>"));
+                } else {
+                    let summary = entries
+                        .iter()
+                        .map(|(name, plat, mods)| format!("{name} ({plat}, {mods} mods)"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    send_mm(
+                        &target,
+                        &format!(
+                            "{PREFIX}<white>Active Feather clients ({}):</white> <gray>{summary}</gray>",
+                            entries.len()
+                        ),
+                    );
+                }
+            }
             "reload" => {
+                let old_cfg = rt.config.clone();
                 rt.config = load_config();
                 let cfg = rt.config.clone();
                 let active_uids: Vec<String> = rt
@@ -627,11 +678,51 @@ impl Guest for FeatherPlugin {
                     .map(|(u, _)| u.clone())
                     .collect();
                 drop(guard);
-                let online_count = (!active_uids.is_empty() && activity_needs_player_count(&cfg))
-                    .then(|| server::online_players().len().max(1));
+
+                let (newly_blocked, newly_unblocked) =
+                    diff_mod_lists(&old_cfg.blocked_mods, &cfg.blocked_mods);
+                let (newly_disabled, newly_enabled) =
+                    diff_mod_lists(&old_cfg.disabled_mods, &cfg.disabled_mods);
+                let clear_rpc = cfg.activity.enabled == Some(false);
+                let clear_pkt = clear_rpc.then(encode_s2c_clear_discord_activity);
+                let unblock_pkt = (!newly_unblocked.is_empty())
+                    .then(|| encode_s2c_mods_action(MOD_ACTION_UNBLOCK, &newly_unblocked));
+                let block_pkt = (!newly_blocked.is_empty())
+                    .then(|| encode_s2c_mods_action(MOD_ACTION_BLOCK, &newly_blocked));
+                let enable_pkt = (!newly_enabled.is_empty())
+                    .then(|| encode_s2c_mods_action(MOD_ACTION_ENABLE, &newly_enabled));
+                let disable_pkt = (!newly_disabled.is_empty())
+                    .then(|| encode_s2c_mods_action(MOD_ACTION_DISABLE, &newly_disabled));
+                let mp_pkt = (cfg.miss_penalty != old_cfg.miss_penalty)
+                    .then_some(cfg.miss_penalty)
+                    .flatten()
+                    .map(encode_s2c_miss_penalty);
+
+                let online_count = (!clear_rpc
+                    && !active_uids.is_empty()
+                    && activity_needs_player_count(&cfg))
+                .then(|| server::online_players().len().max(1));
+
                 for uid in &active_uids {
-                    if let Some(info) = server::get_player_info(uid) {
+                    if let Some(pkt) = &clear_pkt {
+                        send_feather_packet(uid, pkt);
+                    } else if let Some(info) = server::get_player_info(uid) {
                         push_activity_to_player(&cfg, uid, &info.name, &info.world, online_count);
+                    }
+                    if let Some(pkt) = &unblock_pkt {
+                        send_feather_packet(uid, pkt);
+                    }
+                    if let Some(pkt) = &block_pkt {
+                        send_feather_packet(uid, pkt);
+                    }
+                    if let Some(pkt) = &enable_pkt {
+                        send_feather_packet(uid, pkt);
+                    }
+                    if let Some(pkt) = &disable_pkt {
+                        send_feather_packet(uid, pkt);
+                    }
+                    if let Some(pkt) = &mp_pkt {
+                        send_feather_packet(uid, pkt);
                     }
                 }
                 send_mm(
@@ -665,7 +756,7 @@ impl Guest for FeatherPlugin {
             _ => {
                 send_mm(
                     &target,
-                    &format!("{PREFIX}<gray>Usage: /feather <status|reload|clear></gray>"),
+                    &format!("{PREFIX}<gray>Usage: /feather <status|list|reload|clear></gray>"),
                 );
             }
         }
@@ -674,8 +765,13 @@ impl Guest for FeatherPlugin {
 
     fn on_tab_complete(_sender: CommandSender, label: String, args: Vec<String>) -> Vec<String> {
         if label.eq_ignore_ascii_case("feather") && args.len() <= 1 {
-            ["status", "reload", "clear"]
+            let typed = args
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            ["status", "list", "reload", "clear"]
                 .into_iter()
+                .filter(|sub| sub.starts_with(&typed))
                 .map(str::to_string)
                 .collect()
         } else {
@@ -721,5 +817,74 @@ mod tests {
         assert_eq!(r.read_u8().unwrap(), 1);
         assert_eq!(r.read_utf(127).unwrap(), "Playing on BeichenMC");
         assert_eq!(r.read_u8().unwrap(), 1); // partyData present
+    }
+
+    #[test]
+    fn varint_roundtrip_and_overflow_rejection() {
+        for v in [0, 1, 127, 128, 32_767, i32::MAX, -1, i32::MIN] {
+            let mut w = Writer::default();
+            w.write_varint(v);
+            let mut r = Reader::new(&w.buf);
+            assert_eq!(r.read_varint().unwrap(), v);
+        }
+        // 6 continuation bytes must fail
+        let bad = [0x80u8; 6];
+        let mut r = Reader::new(&bad);
+        assert!(r.read_varint().is_err());
+    }
+
+    #[test]
+    fn clamp_feather_str_enforces_2_to_max_chars() {
+        assert_eq!(clamp_feather_str("", 127), None);
+        assert_eq!(clamp_feather_str(" a ", 127), None);
+        assert_eq!(clamp_feather_str(" ok ", 127), Some("ok".into()));
+        let long = "x".repeat(200);
+        assert_eq!(clamp_feather_str(&long, 127).unwrap().chars().count(), 127);
+    }
+
+    #[test]
+    fn encodes_mods_action_world_change_clear_and_miss_penalty() {
+        let mods = vec!["freelook".to_string(), "togglesprint".to_string()];
+        let pkt = encode_s2c_mods_action(MOD_ACTION_UNBLOCK, &mods);
+        let mut r = Reader::new(&pkt);
+        assert_eq!(r.read_varint().unwrap(), S2C_MODS_ACTION);
+        assert_eq!(r.read_varint().unwrap(), MOD_ACTION_UNBLOCK);
+        assert_eq!(r.read_varint().unwrap(), 2);
+        assert_eq!(r.read_utf(64).unwrap(), "freelook");
+        assert_eq!(r.read_utf(64).unwrap(), "togglesprint");
+
+        let w1 = encode_s2c_world_change("minecraft:overworld");
+        let w2 = encode_s2c_world_change("minecraft:overworld");
+        assert_eq!(w1, w2);
+        assert_eq!(w1.len(), 1 + 16);
+        assert_eq!(w1[0], S2C_WORLD_CHANGE as u8);
+
+        assert_eq!(encode_s2c_clear_discord_activity(), vec![S2C_CLEAR_DISCORD_ACTIVITY as u8]);
+        assert_eq!(encode_s2c_miss_penalty(true), vec![S2C_MISS_PENALTY_STATE as u8, 1]);
+        assert_eq!(encode_s2c_miss_penalty(false), vec![S2C_MISS_PENALTY_STATE as u8, 0]);
+    }
+
+    #[test]
+    fn diff_mod_lists_detects_added_and_removed() {
+        let old = vec!["a".into(), "b".into()];
+        let new = vec!["b".into(), "c".into()];
+        let (added, removed) = diff_mod_lists(&old, &new);
+        assert_eq!(added, vec!["c"]);
+        assert_eq!(removed, vec!["a"]);
+    }
+
+    #[test]
+    fn placeholders_and_config_parsing() {
+        let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG).unwrap();
+        assert!(!activity_needs_player_count(&cfg));
+        assert_eq!(
+            expand_placeholders("%player% in %world% (%player_count%)", "Steve", "overworld", 42),
+            "Steve in overworld (42)"
+        );
+
+        let with_count: Config =
+            serde_yaml::from_str("activity:\n  state: '%player_count% online'\nmiss-penalty: false\n").unwrap();
+        assert!(activity_needs_player_count(&with_count));
+        assert_eq!(with_count.miss_penalty, Some(false));
     }
 }
