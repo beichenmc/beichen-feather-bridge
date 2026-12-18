@@ -18,8 +18,8 @@ dependencies = [
 
 [[package]]
 name = "beichen-plugin-fmt"
-version = "0.3.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.3.0-mc26.4#0dbf2c98a9cfb5d5cc80f6a7228c4f53569a90d5"
+version = "0.4.14"
+source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.4.14#bdec769e691462e38c9cb2b42e40f2284fd567a4"
 
 [[package]]
 name = "bitflags"
@@ -76,7 +76,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "feather-bridge"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "beichen-plugin-bindings",
  "beichen-plugin-fmt",
