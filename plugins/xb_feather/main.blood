@@ -1,0 +1,282 @@
+/// Pure-Blood MIT Feather Client server bridge plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext` for live
+/// zero-downtime `/xreload` swaps. All strings persisted into `HotPluginContext`
+/// or emitted as `PluginAction`s are heap-copied via `xb_api.own_str` / `own_bytes`.
+namespace xb_feather
+
+pub const PLUGIN_VERSION_LABEL: str = "v1.0.0-alpha.1"
+pub const REQUIRED_OP_LEVEL: u8 = 2u8
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn split_first_word(s: str) -> (str, str) {
+    let t = s.trim()
+    let sp = t.find(" ") catch {
+        NotFound { .. } => return (t, ""),
+    }
+    let head = t[0u64..sp].clone()
+    let tail = t[(sp + 1u64)..t.len()].trim()
+    (head, tail)
+}
+
+priv fn set_reply(mut ctx: xb_api.HotPluginContext, msg: str) {
+    ctx.reply_text = xb_api.own_str(msg)
+    ctx.handled_command = true
+    ctx.cancel_event = true
+}
+
+priv fn handle_plugin_message(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.channel != FEATHER_CHANNEL {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let actor_id = ctx.actor_id
+    if actor_id == 0u64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let decoded_res: Result<InboundPacket, DecodeError> = try {
+        .Ok(decode_inbound(ctx.payload.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    let decoded = match decoded_res {
+        .Ok(pkt) => pkt,
+        .Err(_) => return xb_api.HOT_RET_ALLOW,
+    }
+    match decoded {
+        .Handshake { protocol_version } => {
+            let prev = player_state(ctx, actor_id)
+            if prev == "active" {
+                return xb_api.HOT_RET_ALLOW
+            }
+            record_handshake(mut ctx, actor_id, ctx.actor_name, protocol_version)
+            let hello = encode_server_hello()
+            let _ = emit_packet(mut ctx, actor_id, hello.view_of())
+        },
+        .ClientHello { platform, mods } => {
+            let prev = player_state(ctx, actor_id)
+            if prev == "active" {
+                return xb_api.HOT_RET_ALLOW
+            }
+            let send_hello = prev != "handshake"
+            record_client_hello(mut ctx, actor_id, ctx.actor_name, platform, mods.view_of())
+            push_client_sync(mut ctx, actor_id, send_hello)
+        },
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_feather_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if ctx.actor_op_level < REQUIRED_OP_LEVEL {
+        set_reply(mut ctx, "[Feather] No permission (requires op >= 2).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (sub_raw, rest) = split_first_word(args)
+    let sub = if sub_raw.is_empty() { "status" } else { ascii_lower(sub_raw) }
+
+    if sub == "status" {
+        let active = get_active_player_ids(ctx).len()
+        let total = get_player_ids(ctx).len()
+        let blocked = get_mod_list(ctx, KEY_BLOCKED_MODS).len()
+        let disabled = get_mod_list(ctx, KEY_DISABLED_MODS).len()
+        let mp = match get_miss_penalty(ctx) {
+            .Some(true) => "on",
+            .Some(false) => "off",
+            .None => "unset",
+        }
+        set_reply(
+            mut ctx,
+            "[Feather ${PLUGIN_VERSION_LABEL}] proto=v${FEATHER_PROTOCOL_VERSION} active=${active} total=${total} blocked=${blocked} disabled=${disabled} misspenalty=${mp}",
+        )
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "list" {
+        let active = get_active_player_ids(ctx)
+        if active.is_empty() {
+            set_reply(mut ctx, "[Feather] No active Feather clients.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let entries: Vec<str> = Vec.with_capacity(active.len())
+        for i in 0u64..active.len() {
+            entries.push(player_summary(ctx, active[i]))
+        }
+        let joined = std.text.join(entries, ", ")
+        set_reply(mut ctx, "[Feather] Active clients (${active.len()}): ${joined}")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "block" {
+        let (mod_id, _) = split_first_word(rest)
+        if mod_id.is_empty() || mod_id.len() > FEATHER_MAX_MOD_CHARS * 4u64 {
+            set_reply(mut ctx, "[Feather] Usage: /feather block <mod>")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let added = add_mod_to_list(mut ctx, KEY_BLOCKED_MODS, mod_id)
+        if added {
+            let pkt = encode_block_mods([mod_id.clone()])
+            let active = get_active_player_ids(ctx)
+            for i in 0u64..active.len() {
+                let _ = emit_packet(mut ctx, active[i], pkt.view_of())
+            }
+            set_reply(mut ctx, "[Feather] Blocked mod '${mod_id}' (${active.len()} client(s) notified).")
+        } else {
+            set_reply(mut ctx, "[Feather] Mod '${mod_id}' is already blocked.")
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "disable" {
+        let (mod_id, _) = split_first_word(rest)
+        if mod_id.is_empty() || mod_id.len() > FEATHER_MAX_MOD_CHARS * 4u64 {
+            set_reply(mut ctx, "[Feather] Usage: /feather disable <mod>")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let added = add_mod_to_list(mut ctx, KEY_DISABLED_MODS, mod_id)
+        if added {
+            let pkt = encode_disable_mods([mod_id.clone()])
+            let active = get_active_player_ids(ctx)
+            for i in 0u64..active.len() {
+                let _ = emit_packet(mut ctx, active[i], pkt.view_of())
+            }
+            set_reply(mut ctx, "[Feather] Disabled mod '${mod_id}' (${active.len()} client(s) notified).")
+        } else {
+            set_reply(mut ctx, "[Feather] Mod '${mod_id}' is already disabled.")
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "clear" {
+        let prev_blocked = clear_mod_list(mut ctx, KEY_BLOCKED_MODS)
+        let prev_disabled = clear_mod_list(mut ctx, KEY_DISABLED_MODS)
+        let active = get_active_player_ids(ctx)
+        let clear_rpc = encode_clear_discord_activity()
+        for i in 0u64..active.len() {
+            let pid = active[i]
+            if !prev_blocked.is_empty() {
+                let pkt = encode_unblock_mods(prev_blocked.view_of())
+                let _ = emit_packet(mut ctx, pid, pkt.view_of())
+            }
+            if !prev_disabled.is_empty() {
+                let pkt = encode_enable_mods(prev_disabled.view_of())
+                let _ = emit_packet(mut ctx, pid, pkt.view_of())
+            }
+            let _ = emit_packet(mut ctx, pid, clear_rpc.view_of())
+        }
+        set_reply(
+            mut ctx,
+            "[Feather] Cleared ${prev_blocked.len()} blocked and ${prev_disabled.len()} disabled mod(s) and activity for ${active.len()} client(s).",
+        )
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "misspenalty" {
+        let (val_raw, _) = split_first_word(rest)
+        let val = ascii_lower(val_raw)
+        if val != "on" && val != "off" {
+            set_reply(mut ctx, "[Feather] Usage: /feather misspenalty <on|off>")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let enabled = val == "on"
+        set_miss_penalty(mut ctx, enabled)
+        let pkt = encode_set_miss_penalty(enabled)
+        let active = get_active_player_ids(ctx)
+        for i in 0u64..active.len() {
+            let _ = emit_packet(mut ctx, active[i], pkt.view_of())
+        }
+        set_reply(mut ctx, "[Feather] Set miss penalty to ${val} (${active.len()} client(s) notified).")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "reload" {
+        let active = get_active_player_ids(ctx)
+        for i in 0u64..active.len() {
+            push_client_sync(mut ctx, active[i], false)
+        }
+        set_reply(mut ctx, "[Feather] Reloaded and refreshed ${active.len()} Feather client(s).")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    set_reply(
+        mut ctx,
+        "[Feather] Usage: /feather [status|list|block <mod>|disable <mod>|clear|misspenalty <on|off>|reload]",
+    )
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Pure, deterministic Feather bridge event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ensure_base_lists(mut ctx)
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_base_lists(mut ctx)
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLUGIN_MESSAGE {
+        return handle_plugin_message(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        if ctx.actor_id != 0u64 {
+            remove_player(mut ctx, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        let trimmed = ctx.text_arg.trim()
+        let cmd_line = if trimmed.starts_with("/") {
+            trimmed[1u64..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
+        let (label, args) = split_first_word(cmd_line)
+        if ascii_lower(label) == "feather" {
+            return handle_feather_command(mut ctx, args)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

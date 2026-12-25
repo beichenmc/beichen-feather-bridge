@@ -1,0 +1,360 @@
+/// Unit tests and VM fuzz tests for `xb_feather` (Feather Server API v6 bridge).
+namespace xb_feather
+
+priv fn read_i64_be(mut c: Cursor, data: [u8]) -> i64 fails { DecodeError } {
+    if data.len() - c.pos < 8u64 {
+        fail .UnexpectedEof
+    }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = (v << 8u64) | data[c.pos + i].to_u64()
+    }
+    c.pos += 8u64
+    v.cast_signed()
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "varint roundtrip and overflow rejection" {
+    let values: Vec<i32> = [0i32, 1i32, 127i32, 128i32, 32767i32, 2_147_483_647i32, -1i32, -2_147_483_648i32]
+    for i in 0u64..values.len() {
+        let expected = values[i]
+        let out = std.bytes.Bytes.new()
+        write_varint(mut out, expected)
+        let raw = out.view_of()
+        let c = Cursor.new()
+        let got_res: Result<i32, DecodeError> = try {
+            .Ok(c.read_varint(raw)?)
+        } catch {
+            e => .Err(e),
+        }
+        assert got_res is .Ok(got) && got == expected
+        assert c.pos == raw.len()
+    }
+
+    // 6 continuation bytes must fail with VarIntTooLong
+    let bad: Vec<u8> = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8]
+    let c2 = Cursor.new()
+    let err: Option<DecodeError> = try {
+        let _ = c2.read_varint(bad.view_of())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert err is .Some(DecodeError.VarIntTooLong)
+}
+
+test "ClientHello decode and ServerHello DisableMods SetMissPenalty DiscordActivity roundtrip" {
+    // C2SHandshake round-trip
+    let hs_bytes = encode_c2s_handshake(6i32)
+    let hs_res: Result<InboundPacket, DecodeError> = try {
+        .Ok(decode_inbound(hs_bytes.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert hs_res is .Ok(InboundPacket.Handshake { protocol_version }) && protocol_version == 6i32
+
+    // C2SClientHello decode
+    let ch_bytes = encode_c2s_client_hello(1i32, ["fabric-api", "sodium"])
+    let ch_res: Result<ClientHello, DecodeError> = try {
+        .Ok(decode_client_hello(ch_bytes.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert ch_res is .Ok(ch)
+        && ch.protocol_version == 6i32
+        && ch.platform == "fabric"
+        && ch.mods.len() == 2u64
+        && ch.mods[0] == "fabric-api"
+        && ch.mods[1] == "sodium"
+
+    // S2CHandshake / ServerHello == [0x00, 0x06]
+    let sh = encode_server_hello()
+    assert sh.len() == 2u64
+    assert sh[0] == 0x00u8
+    assert sh[1] == 0x06u8
+
+    // S2CModsAction (DisableMods) round-trip
+    let dm = encode_disable_mods(["freelook", "togglesprint"])
+    let c = Cursor.new()
+    let dm_res: Result<bool, DecodeError> = try {
+        assert c.read_varint(dm.view_of())? == S2C_MODS_ACTION
+        assert c.read_varint(dm.view_of())? == MOD_ACTION_DISABLE
+        assert c.read_varint(dm.view_of())? == 2i32
+        assert c.read_utf(dm.view_of(), FEATHER_MAX_MOD_CHARS)? == "freelook"
+        assert c.read_utf(dm.view_of(), FEATHER_MAX_MOD_CHARS)? == "togglesprint"
+        assert c.pos == dm.len()
+        .Ok(true)
+    } catch {
+        e => .Err(e),
+    }
+    assert dm_res is .Ok(true)
+
+    // S2CMissPenaltyState exact bytes
+    let mp_on = encode_set_miss_penalty(true)
+    assert mp_on.len() == 2u64 && mp_on[0] == 14u8 && mp_on[1] == 1u8
+    let mp_off = encode_set_miss_penalty(false)
+    assert mp_off.len() == 2u64 && mp_off[0] == 14u8 && mp_off[1] == 0u8
+
+    // S2CSetDiscordActivity round-trip
+    let rpc = encode_discord_activity(DiscordActivity {
+        image: .Some("https://example.com/logo.png"),
+        image_text: .Some("XBeichen"),
+        state: .Some("play.example.com"),
+        details: .Some("Testing Feather v6"),
+        party_size: .Some(12i32),
+        party_max: .Some(100i32),
+        start_ts: .Some(1_700_000_000_000i64),
+        end_ts: .None,
+    })
+    let rc = Cursor.new()
+    let rpc_res: Result<bool, DecodeError> = try {
+        assert rc.read_varint(rpc.view_of())? == S2C_SET_DISCORD_ACTIVITY
+        assert rc.read_bool(rpc.view_of())?
+        assert rc.read_utf(rpc.view_of(), FEATHER_MAX_ACTIVITY_CHARS)? == "https://example.com/logo.png"
+        assert rc.read_bool(rpc.view_of())?
+        assert rc.read_utf(rpc.view_of(), FEATHER_MAX_ACTIVITY_CHARS)? == "XBeichen"
+        assert rc.read_bool(rpc.view_of())?
+        assert rc.read_utf(rpc.view_of(), FEATHER_MAX_ACTIVITY_CHARS)? == "play.example.com"
+        assert rc.read_bool(rpc.view_of())?
+        assert rc.read_utf(rpc.view_of(), FEATHER_MAX_ACTIVITY_CHARS)? == "Testing Feather v6"
+        assert rc.read_bool(rpc.view_of())?
+        let party = read_i64_be(mut rc, rpc.view_of())?
+        assert party == ((12i64 << 32i64) | 100i64)
+        assert rc.read_bool(rpc.view_of())?
+        assert read_i64_be(mut rc, rpc.view_of())? == 1_700_000_000_000i64
+        assert !rc.read_bool(rpc.view_of())?
+        assert rc.pos == rpc.len()
+        .Ok(true)
+    } catch {
+        e => .Err(e),
+    }
+    assert rpc_res is .Ok(true)
+
+    // S2CClearDiscordActivity exact byte
+    let clr = encode_clear_discord_activity()
+    assert clr.len() == 1u64 && clr[0] == 13u8
+}
+
+test "fragmentation splits payloads larger than 32766 bytes onto feather:client/frag" {
+    // At exact boundary: single unfragmented frame on feather:client
+    let exact: Vec<u8> = Vec.with_capacity(FEATHER_MAX_PACKET)
+    for i in 0u64..FEATHER_MAX_PACKET {
+        exact.push((i % 251u64).to_u8())
+    }
+    let single = frame_packet(exact.view_of())
+    assert single.len() == 1u64
+    assert single[0].channel == FEATHER_CHANNEL
+    assert single[0].payload.len() == FEATHER_MAX_PACKET
+
+    // One byte past boundary: header + 2 chunks on feather:client/frag
+    let big_len = FEATHER_MAX_PACKET + 1u64
+    let big: Vec<u8> = Vec.with_capacity(big_len)
+    for i in 0u64..big_len {
+        big.push((i % 251u64).to_u8())
+    }
+    let frames = frame_packet(big.view_of())
+    assert frames.len() == 3u64
+    assert frames[0].channel == FEATHER_FRAG_CHANNEL
+    assert frames[1].channel == FEATHER_FRAG_CHANNEL
+    assert frames[2].channel == FEATHER_FRAG_CHANNEL
+
+    // Verify header: chunk_count=2, total_len=32767
+    let hc = Cursor.new()
+    let hdr_res: Result<bool, DecodeError> = try {
+        assert hc.read_u8(frames[0].payload.view_of())? == 2u8
+        assert hc.read_varint(frames[0].payload.view_of())? == big_len.to_i32()
+        .Ok(true)
+    } catch {
+        e => .Err(e),
+    }
+    assert hdr_res is .Ok(true)
+
+    // Verify chunk frames stay <= 32766 B and reassemble byte-for-byte
+    assert frames[1].payload.len() <= FEATHER_MAX_PACKET
+    assert frames[2].payload.len() <= FEATHER_MAX_PACKET
+    assert frames[1].payload[0] == 0u8
+    assert frames[2].payload[0] == 1u8
+    let reassembled: Vec<u8> = Vec.with_capacity(big_len)
+    reassembled.push_bytes(frames[1].payload.view_of()[1u64..frames[1].payload.len()])
+    reassembled.push_bytes(frames[2].payload.view_of()[1u64..frames[2].payload.len()])
+    assert reassembled.len() == big.len()
+    for i in 0u64..big_len {
+        assert reassembled[i] == big[i]
+    }
+}
+
+test "plugin message handshake commands reload persistence and quit cleanup" {
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+
+    // Load
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KEY_VERSION) is .Some(v) && v == PLUGIN_VERSION_LABEL
+
+    // Op check: non-op cannot run /feather
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 0u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Guest"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/feather status"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("No permission")
+
+    // Configure blocked/disabled mod and misspenalty before player connects
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 0u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather block freelook"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Blocked mod 'freelook'")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 0u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather disable togglesprint"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Disabled mod 'togglesprint'")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 0u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather misspenalty off"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("off")
+
+    // Direct ClientHello on feather:client records player and emits ServerHello + BlockMods + DisableMods + SetMissPenalty
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 5u64, 1u64)
+    ctx.actor_id = 10u64
+    ctx.actor_name = "Alice"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(1i32, ["fabric-api", "sodium"])
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[0] is .SendPluginMessage { target, channel, payload }
+        && target == 10u64 && channel == FEATHER_CHANNEL && payload.len() == 2u64 && payload[0] == 0u8 && payload[1] == 6u8
+    assert ctx.actions[1] is .SendPluginMessage { target, channel, payload }
+        && target == 10u64 && channel == FEATHER_CHANNEL && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_BLOCK.to_u8()
+    assert ctx.actions[2] is .SendPluginMessage { target, channel, payload }
+        && target == 10u64 && channel == FEATHER_CHANNEL && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_DISABLE.to_u8()
+    assert ctx.actions[3] is .SendPluginMessage { target, channel, payload }
+        && target == 10u64 && channel == FEATHER_CHANNEL && payload[0] == S2C_MISS_PENALTY_STATE.to_u8() && payload[1] == 0u8
+
+    // /feather status & /feather list reflect Alice
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 6u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather status"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("active=1")
+    assert ctx.reply_text.contains("blocked=1")
+    assert ctx.reply_text.contains("disabled=1")
+    assert ctx.reply_text.contains("misspenalty=off")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather list"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Alice")
+    assert ctx.reply_text.contains("fabric")
+    assert ctx.reply_text.contains("2 mods")
+
+    // Live /xreload preserves Alice, blocked/disabled lists, and miss-penalty state
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 8u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert get_active_player_ids(ctx).len() == 1u64
+    assert get_mod_list(ctx, KEY_BLOCKED_MODS).len() == 1u64
+    assert get_mod_list(ctx, KEY_DISABLED_MODS).len() == 1u64
+    assert get_miss_penalty(ctx) is .Some(false)
+
+    // /feather reload refreshes Alice
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 9u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 3u64
+    assert ctx.reply_text.contains("refreshed 1")
+
+    // /feather clear sends UnblockMods, EnableMods, ClearDiscordActivity and empties lists
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 10u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/feather clear"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert get_mod_list(ctx, KEY_BLOCKED_MODS).is_empty()
+    assert get_mod_list(ctx, KEY_DISABLED_MODS).is_empty()
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_UNBLOCK.to_u8()
+    assert ctx.actions[1] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_MODS_ACTION.to_u8() && payload[1] == MOD_ACTION_ENABLE.to_u8()
+    assert ctx.actions[2] is .SendPluginMessage { target: _, channel: _, payload }
+        && payload[0] == S2C_CLEAR_DISCORD_ACTIVITY.to_u8()
+
+    // Player quit cleans up Alice's session state
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 11u64, 0u64)
+    ctx.actor_id = 10u64
+    ctx.actor_name = "Alice"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert get_active_player_ids(ctx).is_empty()
+    assert get_player_ids(ctx).is_empty()
+    assert player_state(ctx, 10u64).is_empty()
+    assert !ctx.lists.contains(player_mods_key("10"))
+}
+
+test "two-step Feather v6 handshake followed by ClientHello" {
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Step 1: C2SHandshake -> emits ServerHello only
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 1u64, 1u64)
+    ctx.actor_id = 42u64
+    ctx.actor_name = "Bob"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_handshake(6i32)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert player_state(ctx, 42u64) == "handshake"
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendPluginMessage { target, channel, payload }
+        && target == 42u64 && channel == FEATHER_CHANNEL && payload.len() == 2u64 && payload[0] == 0u8 && payload[1] == 6u8
+
+    // Step 2: C2SClientHello -> transitions to active (does not duplicate ServerHello)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 2u64, 1u64)
+    ctx.actor_id = 42u64
+    ctx.actor_name = "Bob"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = encode_c2s_client_hello(0i32, ["optifine"])
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert player_state(ctx, 42u64) == "active"
+    assert get_active_player_ids(ctx).len() == 1u64
+}
+
+test "untrusted feather:client bytes never panic or trap" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = random.bytes(128u64)
+    // Direct decoder check
+    let r1: Result<InboundPacket, DecodeError> = try {
+        .Ok(decode_inbound(raw.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    let _ = r1
+    let r2: Result<ClientHello, DecodeError> = try {
+        .Ok(decode_client_hello(raw.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    let _ = r2
+
+    // End-to-end plugin message dispatch check (must never panic, trap, or crash)
+    let ctx = xb_api.HotPluginContext.new("xb_feather")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLUGIN_MESSAGE, 1u64, 1u64)
+    ctx.actor_id = 99u64
+    ctx.actor_name = "Fuzz"
+    ctx.channel = FEATHER_CHANNEL
+    ctx.payload = raw
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+}

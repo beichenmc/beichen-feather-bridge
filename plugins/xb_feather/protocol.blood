@@ -1,0 +1,687 @@
+/// Feather Client Server API (protocol v6) wire codec, fragmentation, and
+/// reload-persistent session/policy state stored in `HotPluginContext`.
+///
+/// Independent clean-room MIT implementation of the `feather:client` and
+/// `feather:client/frag` binary protocol (VarInt + length-prefixed UTF-8).
+/// All strings and byte buffers stored into `HotPluginContext` or emitted as
+/// `PluginAction`s are heap-copied via `xb_api.own_str` / `xb_api.own_bytes`
+/// so unloading an old `.so` via `dlclose` never leaves dangling pointers.
+namespace xb_feather
+
+pub const FEATHER_CHANNEL: str = "feather:client"
+pub const FEATHER_FRAG_CHANNEL: str = "feather:client/frag"
+pub const FEATHER_PROTOCOL_VERSION: i32 = 6i32
+pub const FEATHER_MAX_PACKET: u64 = 32766u64
+pub const FEATHER_FRAGMENT_SIZE: u64 = 32765u64
+pub const FEATHER_MAX_FRAGMENTS: u64 = 255u64
+pub const FEATHER_MAX_MODS: i32 = 512i32
+pub const FEATHER_MAX_MOD_CHARS: u64 = 64u64
+pub const FEATHER_MAX_ACTIVITY_CHARS: u64 = 127u64
+
+// Message IDs (client -> server / server -> client).
+pub const C2S_HANDSHAKE: i32 = 0i32
+pub const C2S_CLIENT_HELLO: i32 = 1i32
+
+pub const S2C_HANDSHAKE: i32 = 0i32
+pub const S2C_MODS_ACTION: i32 = 7i32
+pub const S2C_SET_DISCORD_ACTIVITY: i32 = 12i32
+pub const S2C_CLEAR_DISCORD_ACTIVITY: i32 = 13i32
+pub const S2C_MISS_PENALTY_STATE: i32 = 14i32
+
+// Mod action discriminants for `S2C_MODS_ACTION`.
+pub const MOD_ACTION_BLOCK: i32 = 0i32
+pub const MOD_ACTION_UNBLOCK: i32 = 1i32
+pub const MOD_ACTION_ENABLE: i32 = 2i32
+pub const MOD_ACTION_DISABLE: i32 = 3i32
+
+// Persistent state keys in `ctx.kv` and `ctx.lists`.
+pub const KEY_PLAYERS: str = "feather:players"
+pub const KEY_BLOCKED_MODS: str = "feather:blocked_mods"
+pub const KEY_DISABLED_MODS: str = "feather:disabled_mods"
+pub const KEY_MISS_PENALTY: str = "feather:miss_penalty"
+pub const KEY_VERSION: str = "feather:version"
+pub const KEY_ACTIVITY_IMAGE: str = "feather:activity:image"
+pub const KEY_ACTIVITY_IMAGE_TEXT: str = "feather:activity:image_text"
+pub const KEY_ACTIVITY_STATE: str = "feather:activity:state"
+pub const KEY_ACTIVITY_DETAILS: str = "feather:activity:details"
+
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    UnexpectedEof
+    VarIntTooLong
+    NegativeLength(i32)
+    StringTooLong
+    InvalidUtf8
+    InvalidPacketId(i32)
+    TooManyMods(i32)
+}
+
+@derive(Eq, Show)
+pub enum InboundPacket {
+    Handshake { protocol_version: i32 }
+    ClientHello { platform: str, mods: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub struct ClientHello {
+    pub protocol_version: i32,
+    pub platform: str,
+    pub mods: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct DiscordActivity {
+    pub image: Option<str>,
+    pub image_text: Option<str>,
+    pub state: Option<str>,
+    pub details: Option<str>,
+    pub party_size: Option<i32>,
+    pub party_max: Option<i32>,
+    pub start_ts: Option<i64>,
+    pub end_ts: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct FramedPacket {
+    pub channel: str,
+    pub payload: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Wire primitives (VarInt + length-prefixed UTF-8 + big-endian i64)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Cursor {
+    pub pos: u64,
+}
+
+pub fn Cursor.new() -> Cursor {
+    Cursor { pos: 0u64 }
+}
+
+pub fn Cursor.read_u8(mut c: Cursor, data: [u8]) -> u8 fails { DecodeError } {
+    if c.pos >= data.len() {
+        fail .UnexpectedEof
+    }
+    let b = data[c.pos]
+    c.pos += 1u64
+    b
+}
+
+pub fn Cursor.read_bool(mut c: Cursor, data: [u8]) -> bool fails { DecodeError } {
+    c.read_u8(data)? != 0u8
+}
+
+pub fn Cursor.read_varint(mut c: Cursor, data: [u8]) -> i32 fails { DecodeError } {
+    let res: u32 = 0u32
+    let shift: u32 = 0u32
+    loop {
+        if shift >= 32u32 {
+            fail .VarIntTooLong
+        }
+        let b = c.read_u8(data)?
+        res |= (b & 0x7Fu8).to_u32() << shift
+        if (b & 0x80u8) == 0u8 {
+            return res.cast_signed()
+        }
+        shift += 7u32
+    }
+}
+
+pub fn Cursor.read_utf(mut c: Cursor, data: [u8], max_chars: u64) -> str fails { DecodeError } {
+    let raw_len = c.read_varint(data)?
+    if raw_len < 0i32 {
+        fail .NegativeLength(raw_len)
+    }
+    let len = raw_len.to_u64()
+    if max_chars > 0u64 && len > max_chars * 4u64 {
+        fail .StringTooLong
+    }
+    let remaining = data.len() - c.pos
+    if len > remaining {
+        fail .UnexpectedEof
+    }
+    let start = c.pos
+    let end = start + len
+    c.pos = end
+    let slice = data[start..end]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+pub fn write_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(v)
+}
+
+pub fn write_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn write_i64_be(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_be(v.cast_unsigned())
+}
+
+pub fn write_varint(mut out: std.bytes.Bytes, v: i32) {
+    loop (x: u32 = v.cast_unsigned()) {
+        if (x & 0xFFFF_FF80u32) == 0u32 {
+            out.push_byte(x.to_u8())
+            break
+        }
+        out.push_byte(((x & 0x7Fu32) | 0x80u32).to_u8())
+        continue(x >> 7u32)
+    }
+}
+
+pub fn write_utf(mut out: std.bytes.Bytes, s: str) {
+    write_varint(mut out, s.len().to_i32())
+    out.push_str(s)
+}
+
+/// Trims whitespace and clamps Discord activity strings to `2..=max_chars`
+/// Unicode scalar values without splitting multibyte UTF-8 sequences.
+pub fn clamp_activity_str(s: str, max_chars: u64) -> Option<str> {
+    let trimmed = s.trim()
+    let count: u64 = 0u64
+    let byte_end: u64 = 0u64
+    let idx: u64 = 0u64
+    let tlen = trimmed.len()
+    while idx < tlen {
+        let dec = std.text.decode_char(trimmed, idx)
+        if dec.len == 0u64 {
+            break
+        }
+        if count < max_chars {
+            byte_end = idx + dec.len
+        }
+        count += 1u64
+        idx += dec.len
+        if count >= max_chars {
+            break
+        }
+    }
+    if count < 2u64 {
+        return .None
+    }
+    .Some(xb_api.own_str(trimmed[0u64..byte_end]))
+}
+
+priv fn write_opt_utf_limited(mut out: std.bytes.Bytes, val: Option<str>, max_chars: u64) {
+    if val is .Some(raw) {
+        if clamp_activity_str(raw, max_chars) is .Some(clamped) {
+            write_bool(mut out, true)
+            write_utf(mut out, clamped)
+            return
+        }
+    }
+    write_bool(mut out, false)
+}
+
+priv fn write_opt_i64(mut out: std.bytes.Bytes, val: Option<i64>) {
+    if val is .Some(v) {
+        write_bool(mut out, true)
+        write_i64_be(mut out, v)
+    } else {
+        write_bool(mut out, false)
+    }
+}
+
+priv fn platform_name(plat_ord: i32) -> str {
+    if plat_ord == 0i32 {
+        "forge"
+    } else if plat_ord == 1i32 {
+        "fabric"
+    } else {
+        "other"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound decoders (C2S) & test encoders
+// ---------------------------------------------------------------------------
+
+/// Decodes a single incoming `feather:client` message (`C2SHandshake` or `C2SClientHello`).
+pub fn decode_inbound(data: [u8]) -> InboundPacket fails { DecodeError } {
+    let c = Cursor.new()
+    let msg_id = c.read_varint(data)?
+    if msg_id == C2S_HANDSHAKE {
+        let proto = c.read_varint(data)?
+        return .Handshake { protocol_version: proto }
+    }
+    if msg_id == C2S_CLIENT_HELLO {
+        let plat_ord = c.read_varint(data)?
+        let mod_count = c.read_varint(data)?
+        if mod_count < 0i32 || mod_count > FEATHER_MAX_MODS {
+            fail .TooManyMods(mod_count)
+        }
+        let n = mod_count.to_u64()
+        let mods: Vec<str> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let mod_id = c.read_utf(data, FEATHER_MAX_MOD_CHARS)?
+            mods.push(xb_api.own_str(mod_id))
+        }
+        return .ClientHello {
+            platform: xb_api.own_str(platform_name(plat_ord)),
+            mods,
+        }
+    }
+    fail .InvalidPacketId(msg_id)
+}
+
+/// Decodes a `ClientHello` payload (`C2S_CLIENT_HELLO` or `C2S_HANDSHAKE`) into a flat struct.
+pub fn decode_client_hello(data: [u8]) -> ClientHello fails { DecodeError } {
+    let pkt = decode_inbound(data)?
+    match pkt {
+        .Handshake { protocol_version } => ClientHello {
+            protocol_version,
+            platform: xb_api.own_str("unknown"),
+            mods: [],
+        },
+        .ClientHello { platform, mods } => ClientHello {
+            protocol_version: FEATHER_PROTOCOL_VERSION,
+            platform,
+            mods,
+        },
+    }
+}
+
+/// Encodes a `C2SHandshake` packet (`VarInt(0), VarInt(proto)`).
+pub fn encode_c2s_handshake(proto: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, C2S_HANDSHAKE)
+    write_varint(mut out, proto)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a `C2SClientHello` packet (`VarInt(1), VarInt(platform_ord), VarInt(count), ...mods`).
+pub fn encode_c2s_client_hello(platform_ord: i32, mods: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + mods.len() * 16u64)
+    write_varint(mut out, C2S_CLIENT_HELLO)
+    write_varint(mut out, platform_ord)
+    write_varint(mut out, mods.len().to_i32())
+    for i in 0u64..mods.len() {
+        write_utf(mut out, mods[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Outbound encoders (S2C)
+// ---------------------------------------------------------------------------
+
+/// Encodes `S2CHandshake` / `ServerHello` announcing Server API version `6`.
+pub fn encode_server_hello() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut out, S2C_HANDSHAKE)
+    write_varint(mut out, FEATHER_PROTOCOL_VERSION)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `S2CModsAction` (`VarInt(7), VarInt(action), VarInt(count), ...mods`).
+pub fn encode_mods_action(action: i32, mods: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + mods.len() * 16u64)
+    write_varint(mut out, S2C_MODS_ACTION)
+    write_varint(mut out, action)
+    write_varint(mut out, mods.len().to_i32())
+    for i in 0u64..mods.len() {
+        write_utf(mut out, mods[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_block_mods(mods: [str]) -> Vec<u8> {
+    encode_mods_action(MOD_ACTION_BLOCK, mods)
+}
+
+pub fn encode_unblock_mods(mods: [str]) -> Vec<u8> {
+    encode_mods_action(MOD_ACTION_UNBLOCK, mods)
+}
+
+pub fn encode_enable_mods(mods: [str]) -> Vec<u8> {
+    encode_mods_action(MOD_ACTION_ENABLE, mods)
+}
+
+pub fn encode_disable_mods(mods: [str]) -> Vec<u8> {
+    encode_mods_action(MOD_ACTION_DISABLE, mods)
+}
+
+/// Encodes `S2CMissPenaltyState` (`VarInt(14), bool`).
+pub fn encode_set_miss_penalty(enabled: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    write_varint(mut out, S2C_MISS_PENALTY_STATE)
+    write_bool(mut out, enabled)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `S2CSetDiscordActivity` (`VarInt(12)` + 4 optional strings + 3 optional i64s).
+pub fn encode_discord_activity(activity: DiscordActivity) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    write_varint(mut out, S2C_SET_DISCORD_ACTIVITY)
+    write_opt_utf_limited(mut out, activity.image, FEATHER_MAX_ACTIVITY_CHARS)
+    write_opt_utf_limited(mut out, activity.image_text, FEATHER_MAX_ACTIVITY_CHARS)
+    write_opt_utf_limited(mut out, activity.state, FEATHER_MAX_ACTIVITY_CHARS)
+    write_opt_utf_limited(mut out, activity.details, FEATHER_MAX_ACTIVITY_CHARS)
+    let party_data: Option<i64> = match (activity.party_size, activity.party_max) {
+        (.Some(sz), .Some(mx)) => {
+            let hi = sz.to_i64() << 32i64
+            let lo = mx.to_i64() & 0xFFFF_FFFFi64
+            .Some(hi | lo)
+        },
+        _ => .None,
+    }
+    write_opt_i64(mut out, party_data)
+    write_opt_i64(mut out, activity.start_ts)
+    write_opt_i64(mut out, activity.end_ts)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `S2CClearDiscordActivity` (`VarInt(13)`).
+pub fn encode_clear_discord_activity() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    write_varint(mut out, S2C_CLEAR_DISCORD_ACTIVITY)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Automatic fragmentation over `feather:client/frag`
+// ---------------------------------------------------------------------------
+
+/// Splits an encoded S2C message into a single `feather:client` packet when
+/// `<= 32766` bytes, or a header + indexed chunk frames over `feather:client/frag`.
+/// Returns an empty vector if the payload would exceed 255 fragments.
+pub fn frame_packet(encoded: [u8]) -> Vec<FramedPacket> {
+    let total = encoded.len()
+    if total <= FEATHER_MAX_PACKET {
+        return [
+            FramedPacket {
+                channel: xb_api.own_str(FEATHER_CHANNEL),
+                payload: xb_api.own_bytes(encoded),
+            }
+        ]
+    }
+    let num_chunks = (total + FEATHER_FRAGMENT_SIZE - 1u64) / FEATHER_FRAGMENT_SIZE
+    if num_chunks > FEATHER_MAX_FRAGMENTS {
+        return []
+    }
+    let frames: Vec<FramedPacket> = Vec.with_capacity(num_chunks + 1u64)
+    let hdr = std.bytes.Bytes.with_capacity(6u64)
+    write_u8(mut hdr, num_chunks.to_u8())
+    write_varint(mut hdr, total.to_i32())
+    frames.push(FramedPacket {
+        channel: xb_api.own_str(FEATHER_FRAG_CHANNEL),
+        payload: std.bytes.Bytes.into_vec(move hdr),
+    })
+    for idx in 0u64..num_chunks {
+        let start = idx * FEATHER_FRAGMENT_SIZE
+        let end_raw = start + FEATHER_FRAGMENT_SIZE
+        let end = if end_raw < total { end_raw } else { total }
+        let part_len = end - start
+        let buf = std.bytes.Bytes.with_capacity(1u64 + part_len)
+        write_u8(mut buf, idx.to_u8())
+        buf.push_bytes(encoded[start..end])
+        frames.push(FramedPacket {
+            channel: xb_api.own_str(FEATHER_FRAG_CHANNEL),
+            payload: std.bytes.Bytes.into_vec(move buf),
+        })
+    }
+    frames
+}
+
+/// Emits an encoded S2C message to `target`, automatically fragmenting over
+/// `feather:client/frag` when `encoded.len() > 32766`. Returns frames emitted.
+pub fn emit_packet(mut ctx: xb_api.HotPluginContext, target: u64, encoded: [u8]) -> u64 {
+    let total = encoded.len()
+    if total <= FEATHER_MAX_PACKET {
+        ctx.emit_send_plugin_message(target, FEATHER_CHANNEL, encoded)
+        return 1u64
+    }
+    let num_chunks = (total + FEATHER_FRAGMENT_SIZE - 1u64) / FEATHER_FRAGMENT_SIZE
+    if num_chunks > FEATHER_MAX_FRAGMENTS {
+        return 0u64
+    }
+    let hdr = std.bytes.Bytes.with_capacity(6u64)
+    write_u8(mut hdr, num_chunks.to_u8())
+    write_varint(mut hdr, total.to_i32())
+    ctx.emit_send_plugin_message(target, FEATHER_FRAG_CHANNEL, hdr.view_of())
+    let chunk_buf = std.bytes.Bytes.with_capacity(FEATHER_MAX_PACKET)
+    for idx in 0u64..num_chunks {
+        let start = idx * FEATHER_FRAGMENT_SIZE
+        let end_raw = start + FEATHER_FRAGMENT_SIZE
+        let end = if end_raw < total { end_raw } else { total }
+        chunk_buf.clear()
+        write_u8(mut chunk_buf, idx.to_u8())
+        chunk_buf.push_bytes(encoded[start..end])
+        ctx.emit_send_plugin_message(target, FEATHER_FRAG_CHANNEL, chunk_buf.view_of())
+    }
+    num_chunks + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Reload-persistent state helpers (`ctx.kv` and `ctx.lists`)
+// ---------------------------------------------------------------------------
+
+pub fn player_id_key(actor_id: u64) -> str {
+    xb_api.own_str("${actor_id}")
+}
+
+priv fn player_kv_key(pid_key: str, field: str) -> str {
+    xb_api.own_str("feather:p:${pid_key}:${field}")
+}
+
+pub fn player_mods_key(pid_key: str) -> str {
+    xb_api.own_str("feather:p:${pid_key}:mods")
+}
+
+pub fn ensure_base_lists(mut ctx: xb_api.HotPluginContext) {
+    if !ctx.lists.contains(KEY_PLAYERS) {
+        ctx.lists.insert(xb_api.own_str(KEY_PLAYERS), [])
+    }
+    if !ctx.lists.contains(KEY_BLOCKED_MODS) {
+        ctx.lists.insert(xb_api.own_str(KEY_BLOCKED_MODS), [])
+    }
+    if !ctx.lists.contains(KEY_DISABLED_MODS) {
+        ctx.lists.insert(xb_api.own_str(KEY_DISABLED_MODS), [])
+    }
+}
+
+priv fn ensure_player_listed(mut ctx: xb_api.HotPluginContext, pid_key: str) {
+    ensure_base_lists(mut ctx)
+    let players = ctx.lists.get_cloned(KEY_PLAYERS) ?? []
+    if !players.contains(pid_key) {
+        players.push(xb_api.own_str(pid_key))
+        ctx.lists.insert(xb_api.own_str(KEY_PLAYERS), players)
+    }
+}
+
+pub fn player_state(ctx: xb_api.HotPluginContext, actor_id: u64) -> str {
+    let pid_key = player_id_key(actor_id)
+    ctx.kv.lookup(player_kv_key(pid_key, "state")) ?? ""
+}
+
+pub fn record_handshake(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    actor_name: str,
+    protocol_version: i32,
+) {
+    let pid_key = player_id_key(actor_id)
+    ensure_player_listed(mut ctx, pid_key)
+    ctx.kv.insert(player_kv_key(pid_key, "name"), xb_api.own_str(actor_name))
+    ctx.kv.insert(player_kv_key(pid_key, "version"), xb_api.own_str("${protocol_version}"))
+    ctx.kv.insert(player_kv_key(pid_key, "state"), xb_api.own_str("handshake"))
+}
+
+pub fn record_client_hello(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    actor_name: str,
+    platform: str,
+    mods: [str],
+) {
+    let pid_key = player_id_key(actor_id)
+    ensure_player_listed(mut ctx, pid_key)
+    ctx.kv.insert(player_kv_key(pid_key, "name"), xb_api.own_str(actor_name))
+    let ver_key = player_kv_key(pid_key, "version")
+    if !ctx.kv.contains(ver_key) {
+        ctx.kv.insert(ver_key, xb_api.own_str("${FEATHER_PROTOCOL_VERSION}"))
+    }
+    ctx.kv.insert(player_kv_key(pid_key, "platform"), xb_api.own_str(platform))
+    ctx.kv.insert(player_kv_key(pid_key, "state"), xb_api.own_str("active"))
+    let owned_mods: Vec<str> = Vec.with_capacity(mods.len())
+    for i in 0u64..mods.len() {
+        owned_mods.push(xb_api.own_str(mods[i]))
+    }
+    ctx.lists.insert(player_mods_key(pid_key), owned_mods)
+}
+
+pub fn remove_player(mut ctx: xb_api.HotPluginContext, actor_id: u64) {
+    let pid_key = player_id_key(actor_id)
+    if ctx.lists.get_cloned(KEY_PLAYERS) is .Some(players) {
+        let kept: Vec<str> = Vec.with_capacity(players.len())
+        for i in 0u64..players.len() {
+            if players[i] != pid_key {
+                kept.push(xb_api.own_str(players[i]))
+            }
+        }
+        ctx.lists.insert(xb_api.own_str(KEY_PLAYERS), kept)
+    }
+    let _ = ctx.kv.remove(player_kv_key(pid_key, "name"))
+    let _ = ctx.kv.remove(player_kv_key(pid_key, "version"))
+    let _ = ctx.kv.remove(player_kv_key(pid_key, "platform"))
+    let _ = ctx.kv.remove(player_kv_key(pid_key, "state"))
+    let _ = ctx.lists.remove(player_mods_key(pid_key))
+}
+
+pub fn get_player_ids(ctx: xb_api.HotPluginContext) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ctx.lists.get_view(KEY_PLAYERS) is .Some(players) {
+        for i in 0u64..players.len() {
+            let parsed = std.num.parse_u64(players[i]) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if parsed != 0u64 {
+                out.push(parsed)
+            }
+        }
+    }
+    out
+}
+
+pub fn get_active_player_ids(ctx: xb_api.HotPluginContext) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ctx.lists.get_view(KEY_PLAYERS) is .Some(players) {
+        for i in 0u64..players.len() {
+            let key = players[i]
+            let st = ctx.kv.lookup(player_kv_key(key, "state")) ?? ""
+            if st == "active" {
+                let parsed = std.num.parse_u64(key) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                if parsed != 0u64 {
+                    out.push(parsed)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn player_summary(ctx: xb_api.HotPluginContext, pid: u64) -> str {
+    let pid_key = player_id_key(pid)
+    let name = ctx.kv.lookup(player_kv_key(pid_key, "name")) ?? pid_key
+    let ver = ctx.kv.lookup(player_kv_key(pid_key, "version")) ?? "${FEATHER_PROTOCOL_VERSION}"
+    let plat = ctx.kv.lookup(player_kv_key(pid_key, "platform")) ?? "unknown"
+    let mod_count: u64 = if ctx.lists.get_view(player_mods_key(pid_key)) is .Some(ms) {
+        ms.len()
+    } else {
+        0u64
+    }
+    xb_api.own_str("${name} (v${ver}, ${plat}, ${mod_count} mods)")
+}
+
+pub fn get_mod_list(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str> {
+    ctx.lists.get_cloned(list_key) ?? []
+}
+
+pub fn add_mod_to_list(mut ctx: xb_api.HotPluginContext, list_key: str, mod_id: str) -> bool {
+    ensure_base_lists(mut ctx)
+    let mods = ctx.lists.get_cloned(list_key) ?? []
+    if mods.contains(mod_id) {
+        return false
+    }
+    mods.push(xb_api.own_str(mod_id))
+    ctx.lists.insert(xb_api.own_str(list_key), mods)
+    true
+}
+
+pub fn clear_mod_list(mut ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str> {
+    let prev = ctx.lists.get_cloned(list_key) ?? []
+    ctx.lists.insert(xb_api.own_str(list_key), [])
+    prev
+}
+
+pub fn get_miss_penalty(ctx: xb_api.HotPluginContext) -> Option<bool> {
+    if ctx.kv.lookup(KEY_MISS_PENALTY) is .Some(v) {
+        if v == "true" {
+            return .Some(true)
+        }
+        if v == "false" {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+pub fn set_miss_penalty(mut ctx: xb_api.HotPluginContext, enabled: bool) {
+    let label = if enabled { "true" } else { "false" }
+    ctx.kv.insert(xb_api.own_str(KEY_MISS_PENALTY), xb_api.own_str(label))
+}
+
+pub fn get_configured_activity(ctx: xb_api.HotPluginContext) -> Option<DiscordActivity> {
+    let image = ctx.kv.lookup(KEY_ACTIVITY_IMAGE)
+    let image_text = ctx.kv.lookup(KEY_ACTIVITY_IMAGE_TEXT)
+    let state = ctx.kv.lookup(KEY_ACTIVITY_STATE)
+    let details = ctx.kv.lookup(KEY_ACTIVITY_DETAILS)
+    if state is .None && details is .None {
+        return .None
+    }
+    .Some(DiscordActivity {
+        image,
+        image_text,
+        state,
+        details,
+        party_size: .None,
+        party_max: .None,
+        start_ts: .None,
+        end_ts: .None,
+    })
+}
+
+/// Sends initial or refreshed Feather Server API v6 sync packets to `target`.
+pub fn push_client_sync(mut ctx: xb_api.HotPluginContext, target: u64, send_hello: bool) {
+    if send_hello {
+        let hello = encode_server_hello()
+        let _ = emit_packet(mut ctx, target, hello.view_of())
+    }
+    let blocked = get_mod_list(ctx, KEY_BLOCKED_MODS)
+    if !blocked.is_empty() {
+        let pkt = encode_block_mods(blocked.view_of())
+        let _ = emit_packet(mut ctx, target, pkt.view_of())
+    }
+    let disabled = get_mod_list(ctx, KEY_DISABLED_MODS)
+    if !disabled.is_empty() {
+        let pkt = encode_disable_mods(disabled.view_of())
+        let _ = emit_packet(mut ctx, target, pkt.view_of())
+    }
+    if get_miss_penalty(ctx) is .Some(enabled) {
+        let pkt = encode_set_miss_penalty(enabled)
+        let _ = emit_packet(mut ctx, target, pkt.view_of())
+    }
+    if get_configured_activity(ctx) is .Some(activity) {
+        let pkt = encode_discord_activity(activity)
+        let _ = emit_packet(mut ctx, target, pkt.view_of())
+    }
+}
